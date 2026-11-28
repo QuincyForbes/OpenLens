@@ -5744,7 +5744,7 @@ final class ChatClient: SSEEventHandlerDelegate {
         guard let sessionID = currentSession?.id else { return [] }
         let childSessions = sessionsService?.childSessions(forParentID: sessionID) ?? []
 
-        var subagentSteps: [(messageCreatedAt: Date, step: ChatMessage.SubagentStep)] = []
+        var subagentSteps: [(messageCreatedAt: Date, step: ChatMessage.PersistedSubagentStep)] = []
         for message in messages where message.role == .assistant {
             for segment in message.assistantSegments {
                 if case let .subagent(step) = segment.kind {
