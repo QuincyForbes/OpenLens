@@ -6128,13 +6128,30 @@ final class ChatClient: SSEEventHandlerDelegate {
     /// completed so noisy V2 turns cannot starve MainActor with back-to-back
     /// 5-endpoint REST reloads.
     private func scheduleCoalescedStreamReconcile() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let minInterval: TimeInterval = 0.35
-        let elapsed = now - lastStreamSynchronizationCompletedUptime
-        if streamSynchronizationTask == nil && elapsed >= minInterval {
+        if streamSynchronizationTask != nil {
+            // A synchronization pass is already in flight. Bump its generation
+            // directly instead of spawning a separate debounce task that could
+            // fire after the in-flight pass already reported synchronized.
+            // Because `synchronizeCurrentSessionFromServer` already runs with
+            // backoff and a pass cap, repeated reconcile bursts coalesce cleanly.
             synchronizeCurrentSessionFromServer()
             return
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        let minInterval: TimeInterval = 0.35
+        let elapsed = now - lastStreamSynchronizationCompletedUptime
+        if elapsed >= minInterval {
+            synchronizeCurrentSessionFromServer()
+            return
+        }
+        guard !isOfflinePreviewMode,
+              !isDemoMode,
+              !isRecordedReplayMode,
+              currentSession != nil,
+              sessionsService != nil,
+              messagesService != nil
+        else { return }
+        isStreamSynchronized = false
         guard streamReconcileDebounceTask == nil else { return }
         let waitMilliseconds = max(150, Int((minInterval - min(elapsed, minInterval)) * 1_000))
         let targetSessionID = currentSession?.id
@@ -7099,6 +7116,7 @@ final class ChatClient: SSEEventHandlerDelegate {
         sessionWorkGeneration &+= 1
         streamReconcileDebounceTask?.cancel()
         streamReconcileDebounceTask = nil
+        lastStreamSynchronizationCompletedUptime = 0
         diskTranscriptRestoreTask?.cancel()
         diskTranscriptRestoreTask = nil
         streamSynchronizationRetryTask?.cancel()
