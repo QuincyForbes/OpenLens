@@ -178,6 +178,42 @@ final class SessionCacheStore {
 
     // MARK: - Session Catalog Cache
 
+    /// Instant memory-only catalog lookup (never performs disk I/O on MainActor).
+    func memoryCatalog(serverScope rawScope: String?) -> CachedCatalogSnapshot? {
+        guard let rawScope, !rawScope.isEmpty else { return nil }
+        return catalogsByScope[Self.normalizedScope(rawScope)]
+    }
+
+    /// Reads and decodes the persisted catalog off-main-thread on `diskQueue`,
+    /// then caches it in memory.
+    func loadCatalogFromDisk(serverScope rawScope: String?) async -> CachedCatalogSnapshot? {
+        guard let rawScope, !rawScope.isEmpty else { return nil }
+        let scope = Self.normalizedScope(rawScope)
+        if let memory = catalogsByScope[scope] {
+            return memory
+        }
+        guard let url = catalogFileURL(forNormalizedScope: scope) else { return nil }
+        let currentSchema = Self.currentSchemaVersion
+        let decoded: PersistedCatalogPayload? = await withCheckedContinuation { continuation in
+            diskQueue.async {
+                guard let data = try? Data(contentsOf: url),
+                      let payload = Self.decodeCatalogPayload(from: data),
+                      (1...currentSchema).contains(payload.schemaVersion) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: payload)
+            }
+        }
+        guard let decoded else { return nil }
+        if let memory = catalogsByScope[scope] {
+            return memory
+        }
+        let snapshot = makeCatalogSnapshot(from: decoded)
+        catalogsByScope[scope] = snapshot
+        return snapshot
+    }
+
     func loadCatalog(serverScope rawScope: String?) -> CachedCatalogSnapshot? {
         guard let rawScope, !rawScope.isEmpty else { return nil }
         let scope = Self.normalizedScope(rawScope)
@@ -191,7 +227,13 @@ final class SessionCacheStore {
             return nil
         }
 
-        let snapshot = CachedCatalogSnapshot(
+        let snapshot = makeCatalogSnapshot(from: decoded)
+        catalogsByScope[scope] = snapshot
+        return snapshot
+    }
+
+    private func makeCatalogSnapshot(from decoded: PersistedCatalogPayload) -> CachedCatalogSnapshot {
+        CachedCatalogSnapshot(
             rootSessions: decoded.rootSessions,
             childSessions: decoded.childSessions,
             projects: decoded.projects.map {
@@ -200,8 +242,6 @@ final class SessionCacheStore {
             viewedMarkers: decoded.viewedMarkers,
             savedAt: decoded.savedAt
         )
-        catalogsByScope[scope] = snapshot
-        return snapshot
     }
 
     func saveCatalog(
@@ -244,6 +284,56 @@ final class SessionCacheStore {
 
     // MARK: - Session Transcript Cache
 
+    /// Instant memory-only LRU lookup (never performs disk I/O on MainActor).
+    func memoryTranscript(serverScope rawScope: String?, sessionID: String) -> CachedTranscriptSnapshot? {
+        guard !sessionID.isEmpty else { return nil }
+        let scope = Self.normalizedScope(rawScope)
+        let key = TranscriptKey(scope: scope, sessionID: sessionID)
+        if let hit = transcriptsByKey[key] {
+            touchLRU(key)
+            return hit
+        }
+        return nil
+    }
+
+    /// Reads and JSON-decodes a cached transcript on `diskQueue` so switching to
+    /// an evicted session never stalls MainActor with synchronous file I/O.
+    func loadTranscriptFromDisk(serverScope rawScope: String?, sessionID: String) async -> CachedTranscriptSnapshot? {
+        guard !sessionID.isEmpty else { return nil }
+        let scope = Self.normalizedScope(rawScope)
+        let key = TranscriptKey(scope: scope, sessionID: sessionID)
+
+        if let hit = transcriptsByKey[key] {
+            touchLRU(key)
+            return hit
+        }
+
+        guard let fileURL = transcriptFileURL(forNormalizedScope: scope, sessionID: sessionID) else {
+            return nil
+        }
+        let currentSchema = Self.currentSchemaVersion
+        let decoded: PersistedTranscriptPayload? = await withCheckedContinuation { continuation in
+            diskQueue.async {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let payload = Self.decodeTranscriptPayload(from: data),
+                      (1...currentSchema).contains(payload.schemaVersion),
+                      payload.session.id == sessionID else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: payload)
+            }
+        }
+        guard let decoded else { return nil }
+        if let hit = transcriptsByKey[key] {
+            touchLRU(key)
+            return hit
+        }
+        let snapshot = makeTranscriptSnapshot(from: decoded)
+        insertIntoLRU(snapshot, for: key)
+        return snapshot
+    }
+
     func transcript(serverScope rawScope: String?, sessionID: String) -> CachedTranscriptSnapshot? {
         guard !sessionID.isEmpty else { return nil }
         let scope = Self.normalizedScope(rawScope)
@@ -262,6 +352,12 @@ final class SessionCacheStore {
             return nil
         }
 
+        let snapshot = makeTranscriptSnapshot(from: decoded)
+        insertIntoLRU(snapshot, for: key)
+        return snapshot
+    }
+
+    private func makeTranscriptSnapshot(from decoded: PersistedTranscriptPayload) -> CachedTranscriptSnapshot {
         let diffSummaries = decoded.turnDiffSummariesByMessageID ?? [:]
         let restoredMessages = decoded.messages.map { record -> ChatMessage in
             let role = OCMessageRole(rawValue: record.roleRawValue) ?? .assistant
@@ -312,7 +408,7 @@ final class SessionCacheStore {
             )
         }
 
-        let snapshot = CachedTranscriptSnapshot(
+        return CachedTranscriptSnapshot(
             session: decoded.session,
             messages: restoredMessages,
             contextEntries: restoredContexts,
@@ -326,8 +422,6 @@ final class SessionCacheStore {
             isAuthoritative: decoded.isAuthoritative ?? false,
             cachedAt: decoded.savedAt
         )
-        insertIntoLRU(snapshot, for: key)
-        return snapshot
     }
 
     func saveTranscript(

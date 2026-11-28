@@ -94,23 +94,13 @@ struct ChatView: View {
 
     private var chatMainStack: some View {
         VStack(spacing: 0) {
-            if !chatClient.isOfflinePreviewMode,
-               let parentID = chatClient.currentSession?.parentID?.nilIfBlank {
-                SubagentParentBanner(
-                    parentTitle: sessionsService.session(withID: parentID)?.title,
-                    subagentName: chatClient.currentSession?.agent,
-                    isSubagentRunning: chatClient.isLoading,
-                    isStopping: chatClient.isStoppingResponse,
-                    startDate: chatClient.activeTurnStartDate,
-                    isRetroChat: isRetroChat,
-                    onOpenParent: {
-                        openSessionByID(parentID)
-                    },
-                    onStopSubagent: {
-                        chatClient.abort()
-                    }
-                )
-            }
+            ChatSubagentParentBannerHost(
+                chatClient: chatClient,
+                isRetroChat: isRetroChat,
+                onOpenParent: { parentID in
+                    openSessionByID(parentID)
+                }
+            )
 
             ChatMessagesListView(
                 chatClient: chatClient,
@@ -140,13 +130,10 @@ struct ChatView: View {
                 ) : nil
             )
 
-            if let attention = pendingAttention {
-                pendingAttentionBanner(attention)
-            }
-
-            if let error = chatClient.presentedError {
-                presentedErrorBanner(error)
-            }
+            ChatStatusBannersHost(
+                chatClient: chatClient,
+                isRetroChat: isRetroChat
+            )
         }
         .background {
             chatBackground
@@ -163,62 +150,6 @@ struct ChatView: View {
         }
         .overlay {
             dropZoneOverlay
-        }
-    }
-
-    private func pendingAttentionBanner(_ attention: PendingAttention) -> some View {
-        Button(action: attention.open) {
-            HStack(spacing: 8) {
-                Image(systemName: attention.icon)
-                    .font(.system(size: 13))
-                    .foregroundStyle(isRetroChat ? RetroChatStyle.danger : Color.appWarning)
-                Text(attention.title)
-                    .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
-                    .foregroundStyle(primaryTextColor)
-                    .lineLimit(1)
-                Spacer()
-                Text("Review")
-                    .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .semibold))
-                    .foregroundStyle(isRetroChat ? RetroChatStyle.danger : Color.appWarning)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background((isRetroChat ? RetroChatStyle.danger : Color.appWarning).opacity(0.10))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(attention.title). Tap to review.")
-        .transition(.move(edge: .bottom).combined(with: .opacity))
-    }
-
-    private func presentedErrorBanner(_ error: ChatClient.PresentedError) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(isRetroChat ? RetroChatStyle.danger : .orange)
-                .font(.system(size: 13))
-            Text(error.message)
-                .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13))
-                .foregroundStyle(secondaryTextColor)
-            Spacer()
-            Button(error.canRetry ? AppText.tryAgain : AppText.dismiss) {
-                switch error {
-                case .location:
-                    chatClient.synchronizeCurrentSessionFromServer()
-                case .viewing:
-                    chatClient.retryViewingDisplayedResult()
-                case .operation:
-                    chatClient.dismissError()
-                }
-            }
-            .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
-            .foregroundStyle(primaryTextColor)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(isRetroChat ? RetroChatStyle.paperWarm : Color.appSurface)
-        .overlay(alignment: .top) {
-            (isRetroChat ? RetroChatStyle.ink : Color.appSeparator)
-                .frame(height: isRetroChat ? 2 : 0.5)
         }
     }
 
@@ -272,91 +203,58 @@ struct ChatView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                let subagents = chatClient.isOfflinePreviewMode ? [] : chatClient.currentSessionSubagents()
-                let runningSubagents = subagents.filter(\.isRunning).count
-                let latestCompletedReply = chatClient.messages.last(where: { $0.role == .assistant && !$0.isStreaming && !$0.content.isEmpty })?.content
-                ChatHeaderToolbar(
-                    projectName: chatClient.sessionLocationState == .ready
-                        ? (headerSession?.workspaceDisplayName ?? connection.projectName)
-                        : connection.projectName,
-                    branch: connection.branch,
-                    connectionState: connection.state,
-                    sessionTitle: headerSession?.title,
-                    showsRecordingControls: chatClient.isRecordingStream || (debugFeaturesEnabled && chatClient.supportsStreamRecording),
-                    isRecordingStream: chatClient.isRecordingStream,
-                    visualMode: visualMode,
-                    onToggleRecording: {
-                        if chatClient.isRecordingStream {
-                            chatClient.stopStreamRecording()
-                        } else {
-                            chatClient.startStreamRecording()
-                        }
-                    },
-                    onShowInsights: chatClient.currentSession != nil ? {
-                        showSessionInsights = true
-                    } : nil,
-                    onShowSessionReview: (!chatClient.isOfflinePreviewMode && chatClient.currentSession != nil) ? {
-                        showSessionReview = true
-                    } : nil,
-                    onShowMeridianUsage: {
-                        showMeridianUsage = true
-                    },
-                    onShowContext: (chatClient.showsActiveContext || chatClient.contextUsageSummary != nil) ? {
-                        showContextStatus = true
-                    } : nil,
-                    onRenameSession: (!chatClient.isOfflinePreviewMode && chatClient.currentSession != nil) ? {
-                        renameSessionDraft = chatClient.currentSession?.title ?? ""
-                        showRenameSessionAlert = true
-                    } : nil,
-                    onSyncSession: (!chatClient.isOfflinePreviewMode && chatClient.currentSession != nil) ? {
-                        Task { await chatClient.refreshCurrentSessionFromServer() }
-                    } : nil,
-                    onScrollToBottom: chatClient.hasDisplayedMessages ? {
-                        jumpToLatestRequest &+= 1
-                    } : nil,
-                    onSwitchSession: (!chatClient.isOfflinePreviewMode && router != nil) ? {
-                        showSessionSwitcher = true
-                    } : nil,
-                    onShowSubagents: !subagents.isEmpty ? {
-                        showSubagentThreadsSheet = true
-                    } : nil,
-                    onShowActiveAgents: (!chatClient.isOfflinePreviewMode || ScreenshotFixtures.opensActiveAgentsPopover) ? {
-                        showActiveAgentsPopover = true
-                    } : nil,
-                    onStopAllInChat: (!chatClient.isOfflinePreviewMode && (chatClient.isLoading || runningSubagents > 0)) ? {
-                        Task { await chatClient.stopAllCurrentSessionAgents() }
-                    } : nil,
-                    onCopyLastReply: latestCompletedReply != nil ? {
-                        if let latestCompletedReply {
-                            UIPasteboard.general.string = latestCompletedReply
-                        }
-                    } : nil,
-                    otherActiveSessionCount: ScreenshotFixtures.opensActiveAgentsPopover
-                        ? sessionsService.activeSessionCount(excluding: nil)
-                        : (chatClient.isOfflinePreviewMode ? 0 : sessionsService.activeSessionCount(excluding: headerSession?.id)),
-                    subagentCount: subagents.count,
-                    runningSubagentCount: runningSubagents,
-                    showsActiveAgentsPopover: !chatClient.isOfflinePreviewMode || ScreenshotFixtures.opensActiveAgentsPopover,
-                    isShowingActiveAgentsPopover: $showActiveAgentsPopover
-                ) {
-                    ActiveAgentsPopoverView(
-                        currentSession: ScreenshotFixtures.opensActiveAgentsPopover ? nil : headerSession,
-                        isCurrentSessionGenerating: chatClient.isLoading,
-                        currentActivityLabel: chatClient.currentActivity?.currentLabel,
-                        currentTurnStartDate: chatClient.activeTurnStartDate,
-                        currentSubagents: chatClient.isOfflinePreviewMode ? [] : chatClient.currentSessionSubagents(),
-                        currentShellWatchers: chatClient.activeBackgroundWatchers.filter { $0.kind == .shell },
+                ToolbarItem(placement: .principal) {
+                    ChatToolbarPrincipalView(
+                        chatClient: chatClient,
+                        initialSession: initialSession,
+                        visualMode: visualMode,
+                        canSwitchSession: !chatClient.isOfflinePreviewMode && router != nil,
+                        isShowingActiveAgentsPopover: $showActiveAgentsPopover,
+                        onSwitchSession: { showSessionSwitcher = true },
+                        onShowActiveAgents: { showActiveAgentsPopover = true },
                         onSelectSession: { target in
                             chatClient.prepareForOpeningSession(target)
                             router?.selectChatSession(target)
                         },
                         onSelectSessionID: { targetID in
                             openSessionByID(targetID)
-                        },
-                        onStopCurrentSession: {
-                            Task { await chatClient.stopAllCurrentSessionAgents() }
                         }
                     )
+                }
+
+                if chatClient.isRecordingStream || (debugFeaturesEnabled && chatClient.supportsStreamRecording) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ChatToolbarRecordingButtonView(
+                            chatClient: chatClient,
+                            visualMode: visualMode
+                        )
+                    }
+                }
+
+                if chatClient.currentSession != nil || chatClient.showsActiveContext {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        ChatToolbarActionsMenuView(
+                            chatClient: chatClient,
+                            initialSession: initialSession,
+                            visualMode: visualMode,
+                            canSwitchSession: !chatClient.isOfflinePreviewMode && router != nil,
+                            onShowInsights: { showSessionInsights = true },
+                            onShowSessionReview: { showSessionReview = true },
+                            onShowMeridianUsage: { showMeridianUsage = true },
+                            onShowContext: { showContextStatus = true },
+                            onRenameSession: {
+                                renameSessionDraft = chatClient.currentSession?.title ?? ""
+                                showRenameSessionAlert = true
+                            },
+                            onSyncSession: {
+                                Task { await chatClient.refreshCurrentSessionFromServer() }
+                            },
+                            onScrollToBottom: { jumpToLatestRequest &+= 1 },
+                            onSwitchSession: { showSessionSwitcher = true },
+                            onShowSubagents: { showSubagentThreadsSheet = true },
+                            onShowActiveAgents: { showActiveAgentsPopover = true }
+                        )
+                    }
                 }
             }
     }
@@ -632,50 +530,8 @@ struct ChatView: View {
         chatEasterEgg.visualMode
     }
 
-    private struct PendingAttention {
-        let icon: String
-        let title: String
-        let open: () -> Void
-    }
-
-    /// An interaction the agent is blocked on while its sheet is hidden.
-    private var pendingAttention: PendingAttention? {
-        if let permission = chatClient.pendingPermission, !chatClient.showPermissionAlert {
-            return PendingAttention(
-                icon: "lock.shield.fill",
-                title: permission.title?.nilIfBlank ?? permission.toolDisplayName?.nilIfBlank ?? AppText.permissionRequired,
-                open: { chatClient.showPermissionAlert = true }
-            )
-        }
-        if chatClient.pendingQuestion != nil, !chatClient.showQuestionSheet {
-            return PendingAttention(
-                icon: "questionmark.circle.fill",
-                title: "The agent is waiting for your answer",
-                open: { chatClient.showQuestionSheet = true }
-            )
-        }
-        if let form = chatClient.pendingForm, !chatClient.showFormSheet, !chatClient.isResolvingForm {
-            return PendingAttention(
-                icon: "list.bullet.rectangle.fill",
-                title: form.title.nilIfBlank ?? "The agent is waiting for a form response",
-                open: { chatClient.showFormSheet = true }
-            )
-        }
-        return nil
-    }
-
     private var catalogContextID: String {
         "\(connection.projectContextRevision):\(chatClient.sessionLocationState == .ready)"
-    }
-
-    private var headerSession: OCSession? {
-        guard let initialSession else {
-            return chatClient.currentSession
-        }
-
-        return chatClient.currentSession?.id == initialSession.id
-            ? chatClient.currentSession
-            : initialSession
     }
 
     private var isRetroChat: Bool {
@@ -4686,4 +4542,536 @@ private enum ComposerAttachmentSource {
     case photos
     case files
     case repository
+}
+
+// MARK: - Isolated Observation Hosts for Chat Chrome & Toolbar
+
+/// Isolates subagent parent-banner observations (`isLoading`, `activeTurnStartDate`,
+/// `sessionsService`) from root `ChatView.body`.
+private struct ChatSubagentParentBannerHost: View {
+    let chatClient: ChatClient
+    let isRetroChat: Bool
+    let onOpenParent: (String) -> Void
+
+    @Environment(\.sessionsService) private var sessionsService
+
+    var body: some View {
+        if !chatClient.isOfflinePreviewMode,
+           let parentID = chatClient.currentSession?.parentID?.nilIfBlank {
+            SubagentParentBanner(
+                parentTitle: sessionsService.session(withID: parentID)?.title,
+                subagentName: chatClient.currentSession?.agent,
+                isSubagentRunning: chatClient.isLoading,
+                isStopping: chatClient.isStoppingResponse,
+                startDate: chatClient.activeTurnStartDate,
+                isRetroChat: isRetroChat,
+                onOpenParent: {
+                    onOpenParent(parentID)
+                },
+                onStopSubagent: {
+                    chatClient.abort()
+                }
+            )
+        }
+    }
+}
+
+/// Isolates pending-attention and error-banner observations from root `ChatView.body`.
+private struct ChatStatusBannersHost: View {
+    private struct PendingAttention {
+        let icon: String
+        let title: String
+        let open: () -> Void
+    }
+
+    let chatClient: ChatClient
+    let isRetroChat: Bool
+
+    private var primaryTextColor: Color {
+        isRetroChat ? RetroChatStyle.ink : Color.appPrimary
+    }
+
+    private var secondaryTextColor: Color {
+        isRetroChat ? RetroChatStyle.secondaryInk : Color.appSecondary
+    }
+
+    private var pendingAttention: PendingAttention? {
+        if let permission = chatClient.pendingPermission, !chatClient.showPermissionAlert {
+            return PendingAttention(
+                icon: "lock.shield.fill",
+                title: permission.title?.nilIfBlank ?? permission.toolDisplayName?.nilIfBlank ?? AppText.permissionRequired,
+                open: { chatClient.showPermissionAlert = true }
+            )
+        }
+        if chatClient.pendingQuestion != nil, !chatClient.showQuestionSheet {
+            return PendingAttention(
+                icon: "questionmark.circle.fill",
+                title: "The agent is waiting for your answer",
+                open: { chatClient.showQuestionSheet = true }
+            )
+        }
+        if let form = chatClient.pendingForm, !chatClient.showFormSheet, !chatClient.isResolvingForm {
+            return PendingAttention(
+                icon: "list.bullet.rectangle.fill",
+                title: form.title.nilIfBlank ?? "The agent is waiting for a form response",
+                open: { chatClient.showFormSheet = true }
+            )
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let attention = pendingAttention {
+            Button(action: attention.open) {
+                HStack(spacing: 8) {
+                    Image(systemName: attention.icon)
+                        .font(.system(size: 13))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.danger : Color.appWarning)
+                    Text(attention.title)
+                        .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
+                        .foregroundStyle(primaryTextColor)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("Review")
+                        .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .semibold))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.danger : Color.appWarning)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background((isRetroChat ? RetroChatStyle.danger : Color.appWarning).opacity(0.10))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(attention.title). Tap to review.")
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+
+        if let error = chatClient.presentedError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(isRetroChat ? RetroChatStyle.danger : .orange)
+                    .font(.system(size: 13))
+                Text(error.message)
+                    .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13))
+                    .foregroundStyle(secondaryTextColor)
+                Spacer()
+                Button(error.canRetry ? AppText.tryAgain : AppText.dismiss) {
+                    switch error {
+                    case .location:
+                        chatClient.synchronizeCurrentSessionFromServer()
+                    case .viewing:
+                        chatClient.retryViewingDisplayedResult()
+                    case .operation:
+                        chatClient.dismissError()
+                    }
+                }
+                .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
+                .foregroundStyle(primaryTextColor)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(isRetroChat ? RetroChatStyle.paperWarm : Color.appSurface)
+            .overlay(alignment: .top) {
+                (isRetroChat ? RetroChatStyle.ink : Color.appSeparator)
+                    .frame(height: isRetroChat ? 2 : 0.5)
+            }
+        }
+    }
+}
+
+/// Isolated principal toolbar view so global session activity, subagent badges,
+/// and connection status updates never invalidate root `ChatView.body`, the
+/// message list, or the composer.
+private struct ChatToolbarPrincipalView: View {
+    let chatClient: ChatClient
+    let initialSession: OCSession?
+    let visualMode: ChatVisualMode
+    let canSwitchSession: Bool
+    @Binding var isShowingActiveAgentsPopover: Bool
+    let onSwitchSession: () -> Void
+    let onShowActiveAgents: () -> Void
+    let onSelectSession: (OCSession) -> Void
+    let onSelectSessionID: (String) -> Void
+
+    @Environment(\.connection) private var connection
+    @Environment(\.sessionsService) private var sessionsService
+
+    private var isRetroChat: Bool { visualMode.isRetro }
+
+    private var headerSession: OCSession? {
+        guard let initialSession else {
+            return chatClient.currentSession
+        }
+        return chatClient.currentSession?.id == initialSession.id
+            ? chatClient.currentSession
+            : initialSession
+    }
+
+    private var projectName: String? {
+        chatClient.sessionLocationState == .ready
+            ? (headerSession?.workspaceDisplayName ?? connection.projectName)
+            : connection.projectName
+    }
+
+    private var resolvedSessionTitle: String {
+        guard let title = headerSession?.title else { return "OpenCode" }
+        return title.nilIfBlank ?? AppText.titleUntitled
+    }
+
+    private var statusColor: Color {
+        if isRetroChat {
+            switch connection.state {
+            case .connected: return RetroChatStyle.blueAccent
+            case .reconnecting, .connecting: return RetroChatStyle.magentaAccent
+            case .disconnected: return RetroChatStyle.mutedInk.opacity(0.7)
+            case .error: return RetroChatStyle.danger
+            }
+        }
+        switch connection.state {
+        case .connected: return .green
+        case .reconnecting, .connecting: return .orange
+        case .disconnected, .error: return Color.gray.opacity(0.5)
+        }
+    }
+
+    private var sessionTitleLabel: some View {
+        Text(resolvedSessionTitle)
+            .font(isRetroChat ? RetroChatStyle.headerFont : .headline)
+            .foregroundStyle(isRetroChat ? RetroChatStyle.ink : .primary)
+            .lineLimit(1)
+            .padding(.vertical, 4)
+            .padding(.horizontal, 4)
+    }
+
+    var body: some View {
+        let otherActiveSessionCount = ScreenshotFixtures.opensActiveAgentsPopover
+            ? sessionsService.activeSessionCount(excluding: nil)
+            : (chatClient.isOfflinePreviewMode ? 0 : sessionsService.activeSessionCount(excluding: headerSession?.id))
+        let runningSubagentCount = otherActiveSessionCount > 0 || chatClient.isOfflinePreviewMode
+            ? 0
+            : chatClient.currentSessionSubagents().filter(\.isRunning).count
+        let activeBadgeText: String? = {
+            if otherActiveSessionCount > 0 {
+                return "\(otherActiveSessionCount) active"
+            }
+            if runningSubagentCount > 0 {
+                return runningSubagentCount == 1 ? "1 subagent" : "\(runningSubagentCount) subagents"
+            }
+            return nil
+        }()
+        let showsActiveAgentsPopover = !chatClient.isOfflinePreviewMode || ScreenshotFixtures.opensActiveAgentsPopover
+
+        VStack(alignment: .center, spacing: 2) {
+            HStack(spacing: 8) {
+                if canSwitchSession {
+                    Button(action: onSwitchSession) {
+                        HStack(spacing: 4) {
+                            sessionTitleLabel
+                            Image(systemName: "chevron.down")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(isRetroChat ? RetroChatStyle.secondaryInk : Color.appSecondary)
+                        }
+                        .frame(minHeight: 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Switch session, \(resolvedSessionTitle)")
+                    .accessibilityIdentifier("chat.switchSession")
+                } else {
+                    sessionTitleLabel
+                }
+
+                if let badgeText = activeBadgeText {
+                    Button {
+                        if showsActiveAgentsPopover {
+                            onShowActiveAgents()
+                        } else if canSwitchSession {
+                            onSwitchSession()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(isRetroChat ? RetroChatStyle.blueAccent : Color.appAccent)
+                                .frame(width: 6, height: 6)
+                                .symbolEffect(.pulse)
+                            Text(badgeText)
+                                .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(isRetroChat ? RetroChatStyle.blueAccent : Color.appAccent)
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            (isRetroChat ? RetroChatStyle.blueAccent : Color.appAccent).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule()
+                                .stroke((isRetroChat ? RetroChatStyle.blueAccent : Color.appAccent).opacity(0.28), lineWidth: 1)
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Inspect running chats and live agent activity")
+                    .accessibilityLabel("View live agent activity, \(badgeText)")
+                    .accessibilityIdentifier("chat.activeAgentsPill")
+                    .popover(isPresented: $isShowingActiveAgentsPopover, arrowEdge: .top) {
+                        if showsActiveAgentsPopover {
+                            ChatActiveAgentsPopoverHost(
+                                chatClient: chatClient,
+                                headerSession: headerSession,
+                                onSelectSession: onSelectSession,
+                                onSelectSessionID: onSelectSessionID
+                            )
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 6, height: 6)
+                    .symbolEffect(.pulse, isActive: connection.state == .connecting || connection.state == .reconnecting)
+                    .padding(.trailing, 4)
+
+                if let projectName {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.mutedInk : .gray)
+                    Text(projectName)
+                        .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.secondaryInk : .secondary)
+                        .lineLimit(1)
+                }
+
+                if let branch = connection.branch {
+                    if projectName != nil {
+                        Text("\u{00B7}")
+                            .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13))
+                            .foregroundStyle(isRetroChat ? RetroChatStyle.mutedInk : .gray)
+                    }
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.mutedInk : .gray)
+                    Text(branch)
+                        .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .medium))
+                        .foregroundStyle(isRetroChat ? RetroChatStyle.secondaryInk : .secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal)
+            .chatHeaderStatusChrome(visualMode)
+        }
+        .safeAreaPadding(.vertical)
+    }
+}
+
+/// Only evaluates live activity label, subagents, and shell watchers while the
+/// Active Agents popover is actually presented on screen.
+private struct ChatActiveAgentsPopoverHost: View {
+    let chatClient: ChatClient
+    let headerSession: OCSession?
+    let onSelectSession: (OCSession) -> Void
+    let onSelectSessionID: (String) -> Void
+
+    var body: some View {
+        ActiveAgentsPopoverView(
+            currentSession: ScreenshotFixtures.opensActiveAgentsPopover ? nil : headerSession,
+            isCurrentSessionGenerating: chatClient.isLoading,
+            currentActivityLabel: chatClient.currentActivity?.currentLabel,
+            currentTurnStartDate: chatClient.activeTurnStartDate,
+            currentSubagents: chatClient.isOfflinePreviewMode ? [] : chatClient.currentSessionSubagents(),
+            currentShellWatchers: chatClient.activeBackgroundWatchers.filter { $0.kind == .shell },
+            onSelectSession: onSelectSession,
+            onSelectSessionID: onSelectSessionID,
+            onStopCurrentSession: {
+                Task { await chatClient.stopAllCurrentSessionAgents() }
+            }
+        )
+    }
+}
+
+private struct ChatToolbarRecordingButtonView: View {
+    let chatClient: ChatClient
+    let visualMode: ChatVisualMode
+
+    @Environment(\.connection) private var connection
+
+    private var isRetroChat: Bool { visualMode.isRetro }
+
+    private var recordingLabel: String {
+        chatClient.isRecordingStream ? AppText.recordingStop : AppText.recordingStart
+    }
+
+    private var recordingIcon: String {
+        chatClient.isRecordingStream ? "stop.circle.fill" : "record.circle"
+    }
+
+    private var recordingTint: Color {
+        if isRetroChat {
+            return chatClient.isRecordingStream ? RetroChatStyle.danger : RetroChatStyle.secondaryInk
+        }
+        return chatClient.isRecordingStream ? .red : Color.appSecondary
+    }
+
+    private var statusText: String {
+        switch connection.state {
+        case .connected: AppText.statusConnected
+        case .reconnecting: AppText.statusReconnecting
+        case .connecting: AppText.statusConnecting
+        case .disconnected: AppText.statusOffline
+        case .error: AppText.statusError
+        }
+    }
+
+    var body: some View {
+        Button {
+            if chatClient.isRecordingStream {
+                chatClient.stopStreamRecording()
+            } else {
+                chatClient.startStreamRecording()
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: recordingIcon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(recordingLabel)
+                    .font(isRetroChat ? RetroChatStyle.smallFont : .system(size: 13, weight: .semibold, design: .rounded))
+            }
+            .foregroundStyle(recordingTint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .chatRecordingButtonChrome(visualMode)
+        }
+        .accessibilityLabel(recordingLabel)
+        .accessibilityHint(statusText)
+    }
+}
+
+/// Isolated session actions menu so `chatClient.messages`, `isLoading`,
+/// `contextUsageSummary`, `subagents`, and `sessionsService.activeSessionCount`
+/// never invalidate root `ChatView.body`.
+private struct ChatToolbarActionsMenuView: View {
+    let chatClient: ChatClient
+    let initialSession: OCSession?
+    let visualMode: ChatVisualMode
+    let canSwitchSession: Bool
+    let onShowInsights: () -> Void
+    let onShowSessionReview: () -> Void
+    let onShowMeridianUsage: () -> Void
+    let onShowContext: () -> Void
+    let onRenameSession: () -> Void
+    let onSyncSession: () -> Void
+    let onScrollToBottom: () -> Void
+    let onSwitchSession: () -> Void
+    let onShowSubagents: () -> Void
+    let onShowActiveAgents: () -> Void
+
+    @Environment(\.sessionsService) private var sessionsService
+
+    private var isRetroChat: Bool { visualMode.isRetro }
+
+    private var headerSession: OCSession? {
+        guard let initialSession else {
+            return chatClient.currentSession
+        }
+        return chatClient.currentSession?.id == initialSession.id
+            ? chatClient.currentSession
+            : initialSession
+    }
+
+    var body: some View {
+        let subagents = chatClient.isOfflinePreviewMode ? [] : chatClient.currentSessionSubagents()
+        let runningSubagents = subagents.filter(\.isRunning).count
+        let otherActiveSessionCount = ScreenshotFixtures.opensActiveAgentsPopover
+            ? sessionsService.activeSessionCount(excluding: nil)
+            : (chatClient.isOfflinePreviewMode ? 0 : sessionsService.activeSessionCount(excluding: headerSession?.id))
+        let hasSession = chatClient.currentSession != nil
+        let canInspectContext = chatClient.showsActiveContext || chatClient.contextUsageSummary != nil
+        let canStopAll = !chatClient.isOfflinePreviewMode && (chatClient.isLoading || runningSubagents > 0)
+        let canShowActiveAgents = !chatClient.isOfflinePreviewMode || ScreenshotFixtures.opensActiveAgentsPopover
+
+        Menu {
+            if canSwitchSession {
+                Button(action: onSwitchSession) {
+                    Label("Switch Session", systemImage: "bubble.left.and.bubble.right")
+                }
+            }
+            if canShowActiveAgents, (otherActiveSessionCount > 0 || runningSubagents > 0) {
+                Button(action: onShowActiveAgents) {
+                    Label("Live Agent Activity", systemImage: "bolt.horizontal.circle")
+                }
+            }
+            if !subagents.isEmpty {
+                Button(action: onShowSubagents) {
+                    let badge = runningSubagents > 0
+                        ? "Subagent Threads (\(runningSubagents) running)"
+                        : "Subagent Threads (\(subagents.count))"
+                    Label(badge, systemImage: "person.2.wave.2")
+                }
+            }
+            if chatClient.hasDisplayedMessages {
+                Button {
+                    if let latest = chatClient.latestCompletedAssistantReplyContent() {
+                        UIPasteboard.general.string = latest
+                    }
+                } label: {
+                    Label("Copy Last Reply", systemImage: "doc.on.doc")
+                }
+            }
+            if hasSession {
+                Button(action: onShowInsights) {
+                    Label("Session Insights", systemImage: "chart.bar.xaxis")
+                }
+            }
+            if !chatClient.isOfflinePreviewMode && hasSession {
+                Button(action: onShowSessionReview) {
+                    Label("Session Changes & Revert", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+            Button(action: onShowMeridianUsage) {
+                Label("Meridian Usage", systemImage: "gauge.with.dots.needle.67percent")
+            }
+            if canInspectContext {
+                Button(action: onShowContext) {
+                    Label("Inspect Context", systemImage: "text.bubble")
+                }
+            }
+            if !chatClient.isOfflinePreviewMode && hasSession {
+                Button(action: onRenameSession) {
+                    Label("Rename Session", systemImage: "pencil")
+                }
+            }
+            Divider()
+            if !chatClient.isOfflinePreviewMode && hasSession {
+                Button(action: onSyncSession) {
+                    Label("Sync Session", systemImage: "arrow.clockwise")
+                }
+            }
+            if chatClient.hasDisplayedMessages {
+                Button(action: onScrollToBottom) {
+                    Label("Jump to Latest", systemImage: "arrow.down.to.line")
+                }
+            }
+            if canStopAll {
+                Divider()
+                Button(role: .destructive) {
+                    Task { await chatClient.stopAllCurrentSessionAgents() }
+                } label: {
+                    Label(
+                        runningSubagents > 0 ? "Stop Chat & Subagents" : "Stop Running Turn",
+                        systemImage: "stop.circle"
+                    )
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(isRetroChat ? RetroChatStyle.ink : Color.appPrimary)
+        }
+        .accessibilityLabel("Session actions")
+    }
 }

@@ -250,6 +250,8 @@ final class SessionsService {
         viewedMarkers[session.id] = max(viewedMarkers[session.id] ?? 0, viewed)
     }
 
+    @ObservationIgnored private var diskCatalogHydrationTask: Task<Void, Never>?
+
     init(connection: ConnectionManager, cacheStore: SessionCacheStore? = nil) {
         self.connection = connection
         self.cacheStore = cacheStore
@@ -259,19 +261,56 @@ final class SessionsService {
     }
 
     /// Hydrates session catalog, child subagents, projects, and viewed markers
-    /// from the local two-tier cache so app startup and reconnects render immediately.
+    /// from the in-memory cache immediately on Frame 0, and kicks off an off-main-thread
+    /// disk read on cache miss so MainActor is never blocked by file I/O.
     @discardableResult
     func hydrateFromLocalCache() -> [OCSession]? {
         let legacyURLScope = connection.serverURL?.absoluteString
         guard let client = ensureLiveStateScope(),
               let cacheStore,
-              let scope = connection.cacheScopeKey,
-              let cached = cacheStore.loadCatalog(serverScope: scope)
-                ?? legacyURLScope.flatMap({ cacheStore.loadCatalog(serverScope: $0) }),
-              !cached.rootSessions.isEmpty else {
+              let scope = connection.cacheScopeKey else {
             return nil
         }
 
+        if let cached = cacheStore.memoryCatalog(serverScope: scope)
+            ?? legacyURLScope.flatMap({ cacheStore.memoryCatalog(serverScope: $0) }),
+           !cached.rootSessions.isEmpty {
+            return applyCachedCatalog(cached, client: client)
+        }
+
+        // Cache miss in memory: load from disk asynchronously off-main-thread.
+        if diskCatalogHydrationTask == nil {
+            let targetClientID = ObjectIdentifier(client)
+            diskCatalogHydrationTask = Task { [weak self] in
+                defer { self?.diskCatalogHydrationTask = nil }
+                let diskCached = await cacheStore.loadCatalogFromDisk(serverScope: scope)
+                let resolved: SessionCacheStore.CachedCatalogSnapshot?
+                if let diskCached, !diskCached.rootSessions.isEmpty {
+                    resolved = diskCached
+                } else if let legacyURLScope {
+                    resolved = await cacheStore.loadCatalogFromDisk(serverScope: legacyURLScope)
+                } else {
+                    resolved = nil
+                }
+                guard let self,
+                      let resolved,
+                      !resolved.rootSessions.isEmpty,
+                      let liveClient = self.connection.client,
+                      ObjectIdentifier(liveClient) == targetClientID,
+                      self.storedCachedSessions.isEmpty else {
+                    return
+                }
+                _ = self.applyCachedCatalog(resolved, client: liveClient)
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func applyCachedCatalog(
+        _ cached: SessionCacheStore.CachedCatalogSnapshot,
+        client: OpenCodeClient
+    ) -> [OCSession] {
         let clientID = ObjectIdentifier(client)
         if viewedClientID != clientID {
             viewedMarkers = [:]
@@ -317,6 +356,8 @@ final class SessionsService {
         guard let client = connection.client else { return nil }
         let id = ObjectIdentifier(client)
         if liveStateClientID != id {
+            diskCatalogHydrationTask?.cancel()
+            diskCatalogHydrationTask = nil
             liveStateClientID = id
             storedCachedSessions = []
             storedChildSessionsByID = [:]

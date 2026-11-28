@@ -186,6 +186,80 @@ enum ComposerItemImporter {
         return (trimmed as NSString).lastPathComponent
     }
 
+    private nonisolated static let itemProviderTimeoutSeconds: TimeInterval = 15
+
+    private nonisolated final class ItemProviderContinuationBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private let fallback: Value
+        private var continuation: CheckedContinuation<Value, Never>?
+        private var progress: Progress?
+        private var isFinished = false
+
+        init(fallback: Value) {
+            self.fallback = fallback
+        }
+
+        func attach(continuation: CheckedContinuation<Value, Never>, progress: Progress?) {
+            lock.lock()
+            if isFinished {
+                let fallbackValue = fallback
+                lock.unlock()
+                progress?.cancel()
+                continuation.resume(returning: fallbackValue)
+                return
+            }
+            self.continuation = continuation
+            self.progress = progress
+            lock.unlock()
+        }
+
+        func finish(returning value: Value, cancelProgress: Bool = false) {
+            lock.lock()
+            guard !isFinished else {
+                lock.unlock()
+                return
+            }
+            isFinished = true
+            let cont = continuation
+            let prog = progress
+            continuation = nil
+            progress = nil
+            lock.unlock()
+
+            if cancelProgress {
+                prog?.cancel()
+            }
+            cont?.resume(returning: value)
+        }
+    }
+
+    private nonisolated static func withBoundedItemProvider<Value: Sendable>(
+        timeoutSeconds: TimeInterval = itemProviderTimeoutSeconds,
+        fallback: Value,
+        _ start: (@escaping @Sendable (Value) -> Void) -> Progress?
+    ) async -> Value {
+        guard !Task.isCancelled else { return fallback }
+        let box = ItemProviderContinuationBox(fallback: fallback)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timeoutItem = DispatchWorkItem {
+                    box.finish(returning: fallback, cancelProgress: true)
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(
+                    deadline: .now() + timeoutSeconds,
+                    execute: timeoutItem
+                )
+                let progress = start { value in
+                    timeoutItem.cancel()
+                    box.finish(returning: value)
+                }
+                box.attach(continuation: continuation, progress: progress)
+            }
+        } onCancel: {
+            box.finish(returning: fallback, cancelProgress: true)
+        }
+    }
+
     private nonisolated static func loadFileURL(from provider: NSItemProvider) async -> URL? {
         if let data = await loadData(from: provider, typeIdentifier: UTType.fileURL.identifier) {
             if let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL {
@@ -196,12 +270,12 @@ enum ComposerItemImporter {
                 return url
             }
         }
-        return await withCheckedContinuation { continuation in
-            _ = provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, _ in
+        return await withBoundedItemProvider(fallback: URL?.none) { complete in
+            provider.loadInPlaceFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _, _ in
                 if let url, url.isFileURL {
-                    continuation.resume(returning: url)
+                    complete(url)
                 } else {
-                    continuation.resume(returning: nil)
+                    complete(nil)
                 }
             }
         }
@@ -228,14 +302,14 @@ enum ComposerItemImporter {
     ) async -> ImportedItem? {
         // First try file representation so security-scoped or temp files preserve exact bytes.
         let typeID = provider.registeredTypeIdentifiers.first ?? UTType.data.identifier
-        if let payload: LocalComposerFilePayload = await withCheckedContinuation({ continuation in
+        if let payload = await withBoundedItemProvider(fallback: LocalComposerFilePayload?.none, { complete in
             provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, _ in
                 guard let tempURL,
                       let loaded = try? LocalComposerFilePayload.read(from: tempURL) else {
-                    continuation.resume(returning: nil)
+                    complete(nil)
                     return
                 }
-                continuation.resume(returning: loaded)
+                complete(loaded)
             }
         }) {
             switch payload {
@@ -280,9 +354,9 @@ enum ComposerItemImporter {
         from provider: NSItemProvider,
         typeIdentifier: String
     ) async -> Data? {
-        await withCheckedContinuation { continuation in
+        await withBoundedItemProvider(fallback: Data?.none) { complete in
             provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
-                continuation.resume(returning: data)
+                complete(data)
             }
         }
     }

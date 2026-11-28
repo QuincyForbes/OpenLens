@@ -93,6 +93,7 @@ struct WorkspaceRootView: View {
     @State private var filteredCommands: [WorkspaceCommandItem] = []
     @State private var workspaceOptions: [WorkspaceSelectionOption] = []
     @State private var workingTreeSummary = WorkingTreeSummary.empty
+    @State private var needsWorkspaceRefresh = false
     private let appearancePreference = AppearancePreference.shared
 
     var body: some View {
@@ -124,15 +125,31 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: chatClient.currentSession?.id) { _, newID in
             guard newID != nil else { return }
-            Task {
-                await refreshWorkspace()
+            if router.selectedTab == .workspace {
+                Task {
+                    await refreshWorkspace()
+                }
+            } else {
+                needsWorkspaceRefresh = true
             }
         }
         .refreshable {
+            needsWorkspaceRefresh = false
             await refreshWorkspace()
         }
         .onChange(of: chatClient.isLoading) { wasLoading, isLoading in
             guard wasLoading, !isLoading else { return }
+            if router.selectedTab == .workspace {
+                Task {
+                    await refreshWorkspace()
+                }
+            } else {
+                needsWorkspaceRefresh = true
+            }
+        }
+        .onChange(of: router.selectedTab) { _, newTab in
+            guard newTab == .workspace, needsWorkspaceRefresh else { return }
+            needsWorkspaceRefresh = false
             Task {
                 await refreshWorkspace()
             }
@@ -1141,16 +1158,10 @@ private struct WorkspaceActivityHeatmap: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
             .frame(height: heatmapHeight(for: availableWidth))
-            .background {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear {
-                            updateAvailableWidth(proxy.size.width)
-                        }
-                        .onChange(of: proxy.size.width) { _, newWidth in
-                            updateAvailableWidth(newWidth)
-                        }
-                }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { newWidth in
+                updateAvailableWidth(newWidth)
             }
 
             HStack {
@@ -1207,8 +1218,9 @@ private struct WorkspaceActivityHeatmap: View {
     }
 
     private func updateAvailableWidth(_ width: CGFloat) {
-        guard width > 0 else { return }
-        availableWidth = width
+        let quantized = (width / 8).rounded() * 8
+        guard quantized > 0, abs(availableWidth - quantized) >= 8 else { return }
+        availableWidth = quantized
     }
 
     private func loadActivity() async {

@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 import os
@@ -1456,6 +1457,9 @@ final class ChatClient: SSEEventHandlerDelegate {
     /// notifications while that authoritative refresh is in flight.
     @ObservationIgnored private var streamSynchronizationTask: Task<Void, Never>?
     @ObservationIgnored private var streamSynchronizationRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var streamReconcileDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var diskTranscriptRestoreTask: Task<Void, Never>?
+    @ObservationIgnored private var lastStreamSynchronizationCompletedUptime: TimeInterval = 0
     private var streamSynchronizationRetryCount = 0
     private var sessionWorkGeneration: UInt = 0
     private struct SessionComposerDraft: Equatable {
@@ -2259,38 +2263,57 @@ final class ChatClient: SSEEventHandlerDelegate {
             composerPastedSnippets = []
         }
 
-        // Restore cached transcript, display depth & todos immediately on Frame 0.
+        // Restore cached transcript, display depth & todos immediately on Frame 0
+        // from the in-memory LRU; fall back to an off-main-thread disk read on miss
+        // so switching sessions never stalls MainActor with file I/O or JSON decoding.
         let legacyURLScope = connection?.serverURL?.absoluteString
-        let cachedSnapshot = sessionCacheStore.transcript(serverScope: serverCacheScope, sessionID: session.id)
+        let primaryScope = serverCacheScope
+        let cachedSnapshot = sessionCacheStore.memoryTranscript(serverScope: primaryScope, sessionID: session.id)
             ?? legacyURLScope.flatMap {
-                sessionCacheStore.transcript(serverScope: $0, sessionID: session.id)
+                sessionCacheStore.memoryTranscript(serverScope: $0, sessionID: session.id)
             }
         let knownStatus = sessionsService?.effectiveStatuses[session.id]
         let isKnownWorking = SessionListOrganization.isWorking(knownStatus)
 
         if let cached = cachedSnapshot {
-            cachedTurnDiffSummariesByMessageID = cached.turnDiffSummariesByMessageID
-            preserveTurnFileChanges(in: cached.messages)
-            todos = cached.todos
-            hiddenTodoCount = cached.hiddenTodoCount
-            if cached.displayLimit > displayLimit {
-                displayLimit = cached.displayLimit
-            }
-            replaceTranscript(
-                SessionTranscript(
-                    messages: cached.messages,
-                    contextEntries: cached.contextEntries,
-                    entryOrder: cached.entryOrder,
-                    olderCursor: cached.olderCursor
+            applyCachedTranscriptSnapshot(cached, for: session, isKnownWorking: isKnownWorking)
+        } else {
+            let sessionID = session.id
+            let targetSession = session
+            let cacheStore = sessionCacheStore
+            diskTranscriptRestoreTask?.cancel()
+            diskTranscriptRestoreTask = Task { [weak self] in
+                let diskSnapshot = await cacheStore.loadTranscriptFromDisk(
+                    serverScope: primaryScope,
+                    sessionID: sessionID
                 )
-            )
-            if !isKnownWorking,
-               cached.isAuthoritative,
-               session.time.updated > 0,
-               cached.syncedUpdatedAt == session.time.updated,
-               session.revert == cached.session.revert {
-                currentSessionRestoredAuthoritativeUpdatedAt = cached.syncedUpdatedAt
-                isStreamSynchronized = true
+                let resolved: SessionCacheStore.CachedTranscriptSnapshot?
+                if let diskSnapshot {
+                    resolved = diskSnapshot
+                } else if let legacyURLScope {
+                    resolved = await cacheStore.loadTranscriptFromDisk(
+                        serverScope: legacyURLScope,
+                        sessionID: sessionID
+                    )
+                } else {
+                    resolved = nil
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      let resolved,
+                      self.currentSession?.id == sessionID,
+                      self.messages.isEmpty,
+                      self.contextEntries.isEmpty else {
+                    return
+                }
+                let currentlyWorking = SessionListOrganization.isWorking(
+                    self.sessionsService?.effectiveStatuses[sessionID]
+                ) || self.isLoading
+                self.applyCachedTranscriptSnapshot(
+                    resolved,
+                    for: targetSession,
+                    isKnownWorking: currentlyWorking
+                )
             }
         }
 
@@ -2312,6 +2335,36 @@ final class ChatClient: SSEEventHandlerDelegate {
         }
 
         preparedSessionID = session.id
+    }
+
+    private func applyCachedTranscriptSnapshot(
+        _ cached: SessionCacheStore.CachedTranscriptSnapshot,
+        for session: OCSession,
+        isKnownWorking: Bool
+    ) {
+        cachedTurnDiffSummariesByMessageID = cached.turnDiffSummariesByMessageID
+        preserveTurnFileChanges(in: cached.messages)
+        todos = cached.todos
+        hiddenTodoCount = cached.hiddenTodoCount
+        if cached.displayLimit > displayLimit {
+            displayLimit = cached.displayLimit
+        }
+        replaceTranscript(
+            SessionTranscript(
+                messages: cached.messages,
+                contextEntries: cached.contextEntries,
+                entryOrder: cached.entryOrder,
+                olderCursor: cached.olderCursor
+            )
+        )
+        if !isKnownWorking,
+           cached.isAuthoritative,
+           session.time.updated > 0,
+           cached.syncedUpdatedAt == session.time.updated,
+           session.revert == cached.session.revert {
+            currentSessionRestoredAuthoritativeUpdatedAt = cached.syncedUpdatedAt
+            isStreamSynchronized = true
+        }
     }
 
     /// True when the destination view must run the authoritative load: either
@@ -3298,6 +3351,8 @@ final class ChatClient: SSEEventHandlerDelegate {
               messagesService != nil
         else { return }
 
+        streamReconcileDebounceTask?.cancel()
+        streamReconcileDebounceTask = nil
         streamSynchronizationRetryTask?.cancel()
         streamSynchronizationRetryTask = nil
         streamSynchronizationGeneration &+= 1
@@ -3310,9 +3365,27 @@ final class ChatClient: SSEEventHandlerDelegate {
         streamSynchronizationTask = Task { [weak self] in
             guard let self else { return }
 
+            var consecutivePasses = 0
+            let maximumConsecutivePasses = 4
+
             while !Task.isCancelled {
                 guard self.streamSynchronizationToken == token,
                       self.connection?.client === recoveringClient else { break }
+                if consecutivePasses >= maximumConsecutivePasses {
+                    break
+                }
+                if consecutivePasses > 0 {
+                    let backoffMilliseconds = min(200 * (1 << (consecutivePasses - 1)), 1_000)
+                    do {
+                        try await Task.sleep(for: .milliseconds(backoffMilliseconds))
+                    } catch {
+                        break
+                    }
+                    guard !Task.isCancelled,
+                          self.streamSynchronizationToken == token,
+                          self.connection?.client === recoveringClient else { break }
+                }
+                consecutivePasses += 1
                 let generation = self.streamSynchronizationGeneration
                 let stream = self.connection?.sseClient
                 let gapGeneration = await stream?.synchronizationGeneration()
@@ -3372,6 +3445,7 @@ final class ChatClient: SSEEventHandlerDelegate {
                 guard generation == self.streamSynchronizationGeneration else { continue }
                 self.isStreamSynchronized = true
                 self.streamSynchronizationRetryCount = 0
+                self.lastStreamSynchronizationCompletedUptime = ProcessInfo.processInfo.systemUptime
                 if let error = self.errorMessage, [
                     "Failed to refresh session status:", "Failed to recover pending interactions:",
                     "Failed to synchronize chat:", "Failed to load messages:",
@@ -5662,10 +5736,38 @@ final class ChatClient: SSEEventHandlerDelegate {
 
     // MARK: - Abort
 
+    func latestCompletedAssistantReplyContent() -> String? {
+        messages.last(where: { $0.role == .assistant && !$0.isStreaming && !$0.content.isEmpty })?.content
+    }
+
     func currentSessionSubagents() -> [SubagentThreadItem] {
         guard let sessionID = currentSession?.id else { return [] }
-        let statuses = sessionsService?.effectiveStatuses ?? [:]
         let childSessions = sessionsService?.childSessions(forParentID: sessionID) ?? []
+
+        var subagentSteps: [(messageCreatedAt: Date, step: ChatMessage.SubagentStep)] = []
+        for message in messages where message.role == .assistant {
+            for segment in message.assistantSegments {
+                if case let .subagent(step) = segment.kind {
+                    subagentSteps.append((message.createdAt, step))
+                }
+            }
+        }
+        if let pending = pendingAssistantMessage,
+           pending.role == .assistant,
+           !messages.contains(where: { $0.id == pending.id }) {
+            for segment in pending.assistantSegments {
+                if case let .subagent(step) = segment.kind {
+                    subagentSteps.append((pending.createdAt, step))
+                }
+            }
+        }
+
+        let subagentContextEntries = contextEntries.filter { $0.subagentResult?.childID != nil }
+        if subagentSteps.isEmpty && subagentContextEntries.isEmpty && childSessions.isEmpty {
+            return []
+        }
+
+        let statuses = sessionsService?.effectiveStatuses ?? [:]
         let childrenByID = Dictionary(uniqueKeysWithValues: childSessions.map { ($0.id, $0) })
 
         var itemsByKey: [String: SubagentThreadItem] = [:]
@@ -5679,20 +5781,13 @@ final class ChatClient: SSEEventHandlerDelegate {
             itemsByKey[key] = item
         }
 
-        var allMessages = messages
-        if let pending = pendingAssistantMessage, !allMessages.contains(where: { $0.id == pending.id }) {
-            allMessages.append(pending)
-        }
-
         var explicitlyLinkedChildIDs = Set<String>()
-        for message in allMessages where message.role == .assistant {
-            for segment in message.assistantSegments {
-                if case let .subagent(step) = segment.kind, let cid = step.childSessionID {
-                    explicitlyLinkedChildIDs.insert(cid)
-                }
+        for (_, step) in subagentSteps {
+            if let cid = step.childSessionID {
+                explicitlyLinkedChildIDs.insert(cid)
             }
         }
-        for entry in contextEntries {
+        for entry in subagentContextEntries {
             if let cid = entry.subagentResult?.childID {
                 explicitlyLinkedChildIDs.insert(cid)
             }
@@ -5701,65 +5796,62 @@ final class ChatClient: SSEEventHandlerDelegate {
             .filter { !explicitlyLinkedChildIDs.contains($0.id) }
             .sorted { $0.createdAt < $1.createdAt }
 
-        for message in allMessages where message.role == .assistant {
-            for segment in message.assistantSegments {
-                guard case let .subagent(step) = segment.kind else { continue }
-                var resolvedChildID = step.childSessionID
-                if resolvedChildID == nil, !unclaimedChildren.isEmpty {
-                    // When a subagent tool call is still running, OpenCode may not attach
-                    // `metadata.sessionId` until completion while `SessionsService` already
-                    // knows the child session via `parentID`. Correlate them so the UI never
-                    // displays the same running subagent twice under `call_...` and `ses_...`.
-                    let minCreated = message.createdAt.addingTimeInterval(-10).timeIntervalSince1970
-                    let stepAgent = step.agentName?.lowercased()
-                    let matchIndex = unclaimedChildren.firstIndex { candidate in
-                        guard candidate.createdAt >= minCreated else { return false }
-                        if let stepAgent, let candidateAgent = candidate.agent?.lowercased() {
-                            return stepAgent == candidateAgent
-                        }
-                        return step.isActive && SessionListOrganization.isWorking(statuses[candidate.id])
-                    } ?? (step.isActive ? unclaimedChildren.firstIndex {
-                        SessionListOrganization.isWorking(statuses[$0.id]) && $0.createdAt >= minCreated
-                    } : nil)
-
-                    if let matchIndex {
-                        let matched = unclaimedChildren.remove(at: matchIndex)
-                        resolvedChildID = matched.id
+        for (messageCreatedAt, step) in subagentSteps {
+            var resolvedChildID = step.childSessionID
+            if resolvedChildID == nil, !unclaimedChildren.isEmpty {
+                // When a subagent tool call is still running, OpenCode may not attach
+                // `metadata.sessionId` until completion while `SessionsService` already
+                // knows the child session via `parentID`. Correlate them so the UI never
+                // displays the same running subagent twice under `call_...` and `ses_...`.
+                let minCreated = messageCreatedAt.addingTimeInterval(-10).timeIntervalSince1970
+                let stepAgent = step.agentName?.lowercased()
+                let matchIndex = unclaimedChildren.firstIndex { candidate in
+                    guard candidate.createdAt >= minCreated else { return false }
+                    if let stepAgent, let candidateAgent = candidate.agent?.lowercased() {
+                        return stepAgent == candidateAgent
                     }
-                }
+                    return step.isActive && SessionListOrganization.isWorking(statuses[candidate.id])
+                } ?? (step.isActive ? unclaimedChildren.firstIndex {
+                    SessionListOrganization.isWorking(statuses[$0.id]) && $0.createdAt >= minCreated
+                } : nil)
 
-                let childID = resolvedChildID
-                let childSession = childID.flatMap { childrenByID[$0] }
-                let serverWorking = childID.map { SessionListOrganization.isWorking(statuses[$0]) } ?? false
-                let locallyStopped = childID.map { locallyStoppedSubagentIDs.contains($0) } ?? false
-                let isRunning = !locallyStopped && (serverWorking || step.isActive)
-                let stateLabel: String = {
-                    if isRunning { return "Running" }
-                    if locallyStopped || step.resultState == .cancelled { return "Cancelled" }
-                    if step.isError { return "Failed" }
-                    return "Done"
-                }()
-                let resolvedTitle = childSession?.title.nilIfBlank
-                    ?? step.detail.nilIfBlank
-                    ?? step.title
-                upsert(
-                    SubagentThreadItem(
-                        id: childID ?? step.id,
-                        childSessionID: childID,
-                        title: resolvedTitle,
-                        agentName: step.agentName ?? childSession?.agent,
-                        detail: (isRunning ? childID.flatMap { sessionsService?.liveActivity(for: $0)?.statusLabel } : nil)
-                            ?? step.detail.nilIfBlank,
-                        isRunning: isRunning,
-                        stateLabel: stateLabel,
-                        isError: !isRunning && step.isError,
-                        startedAt: childSession.flatMap { sessionsService?.activeStartDate(for: $0) ?? ElapsedDurationFormatter.activeStartDate(for: $0) } ?? message.createdAt
-                    )
-                )
+                if let matchIndex {
+                    let matched = unclaimedChildren.remove(at: matchIndex)
+                    resolvedChildID = matched.id
+                }
             }
+
+            let childID = resolvedChildID
+            let childSession = childID.flatMap { childrenByID[$0] }
+            let serverWorking = childID.map { SessionListOrganization.isWorking(statuses[$0]) } ?? false
+            let locallyStopped = childID.map { locallyStoppedSubagentIDs.contains($0) } ?? false
+            let isRunning = !locallyStopped && (serverWorking || step.isActive)
+            let stateLabel: String = {
+                if isRunning { return "Running" }
+                if locallyStopped || step.resultState == .cancelled { return "Cancelled" }
+                if step.isError { return "Failed" }
+                return "Done"
+            }()
+            let resolvedTitle = childSession?.title.nilIfBlank
+                ?? step.detail.nilIfBlank
+                ?? step.title
+            upsert(
+                SubagentThreadItem(
+                    id: childID ?? step.id,
+                    childSessionID: childID,
+                    title: resolvedTitle,
+                    agentName: step.agentName ?? childSession?.agent,
+                    detail: (isRunning ? childID.flatMap { sessionsService?.liveActivity(for: $0)?.statusLabel } : nil)
+                        ?? step.detail.nilIfBlank,
+                    isRunning: isRunning,
+                    stateLabel: stateLabel,
+                    isError: !isRunning && step.isError,
+                    startedAt: childSession.flatMap { sessionsService?.activeStartDate(for: $0) ?? ElapsedDurationFormatter.activeStartDate(for: $0) } ?? messageCreatedAt
+                )
+            )
         }
 
-        for entry in contextEntries {
+        for entry in subagentContextEntries {
             guard let result = entry.subagentResult, let childID = result.childID else { continue }
             let childSession = childrenByID[childID]
             let serverWorking = SessionListOrganization.isWorking(statuses[childID])
@@ -6009,10 +6101,13 @@ final class ChatClient: SSEEventHandlerDelegate {
                 guard sessionID == currentSession?.id else { return }
                 refreshViewedResultMarker()
             } else if event.type == "session.reconcile" {
-                if (event.properties?.value as? [String: Any])?["locationChanged"] as? Bool == true {
+                let locationChanged = (event.properties?.value as? [String: Any])?["locationChanged"] as? Bool == true
+                if locationChanged {
                     sessionLocationState = .rebinding
+                    synchronizeCurrentSessionFromServer()
+                } else {
+                    scheduleCoalescedStreamReconcile()
                 }
-                synchronizeCurrentSessionFromServer()
             } else {
                 refreshInboxAfterChange()
             }
@@ -6024,7 +6119,35 @@ final class ChatClient: SSEEventHandlerDelegate {
         sseHandler?.handleInboundEvent(inboundEvent)
         if usesV2SessionAPI, case .cold(.sessionUpdated(let update), _) = inboundEvent,
            let update, update.sessionID == currentSession?.id, update.refreshesTranscript {
+            scheduleCoalescedStreamReconcile()
+        }
+    }
+
+    /// Runs the first reconcile immediately, but coalesces bursts of follow-up
+    /// `session.reconcile` events while a sync is already in flight or just
+    /// completed so noisy V2 turns cannot starve MainActor with back-to-back
+    /// 5-endpoint REST reloads.
+    private func scheduleCoalescedStreamReconcile() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let minInterval: TimeInterval = 0.35
+        let elapsed = now - lastStreamSynchronizationCompletedUptime
+        if streamSynchronizationTask == nil && elapsed >= minInterval {
             synchronizeCurrentSessionFromServer()
+            return
+        }
+        guard streamReconcileDebounceTask == nil else { return }
+        let waitMilliseconds = max(150, Int((minInterval - min(elapsed, minInterval)) * 1_000))
+        let targetSessionID = currentSession?.id
+        streamReconcileDebounceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(waitMilliseconds))
+            } catch {
+                return
+            }
+            guard let self else { return }
+            self.streamReconcileDebounceTask = nil
+            guard self.currentSession?.id == targetSessionID else { return }
+            self.synchronizeCurrentSessionFromServer()
         }
     }
 
@@ -6974,6 +7097,10 @@ final class ChatClient: SSEEventHandlerDelegate {
 
     private func resetSessionState() {
         sessionWorkGeneration &+= 1
+        streamReconcileDebounceTask?.cancel()
+        streamReconcileDebounceTask = nil
+        diskTranscriptRestoreTask?.cancel()
+        diskTranscriptRestoreTask = nil
         streamSynchronizationRetryTask?.cancel()
         streamSynchronizationRetryTask = nil
         streamSynchronizationRetryCount = 0

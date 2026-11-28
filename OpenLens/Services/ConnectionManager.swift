@@ -837,18 +837,33 @@ final class ConnectionManager: ConnectionProviding {
 
     private func connectSSEAndWait(_ sse: SSEClient) async {
         guard !Task.isCancelled, sseClient === sse else { return }
-        await withCheckedContinuation { continuation in
-            sseConnectionContinuation = continuation
-            let generation = connectionGeneration
-            let timeout = sseConnectionTimeout
-            sseConnectionDeadline = Task { [weak self] in
-                do { try await Task.sleep(for: timeout) } catch { return }
-                guard let self, self.connectionGeneration == generation,
-                      self.sseClient === sse, self.sseConnectionContinuation != nil else { return }
-                self.tearDownConnection()
-                self.state = .error("Timed out connecting to the live event stream. Please retry.")
+        let generation = connectionGeneration
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled,
+                      self.connectionGeneration == generation,
+                      self.sseClient === sse else {
+                    continuation.resume()
+                    return
+                }
+                sseConnectionContinuation = continuation
+                let timeout = sseConnectionTimeout
+                sseConnectionDeadline = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    guard let self, self.connectionGeneration == generation,
+                          self.sseClient === sse, self.sseConnectionContinuation != nil else { return }
+                    self.tearDownConnection()
+                    self.state = .error("Timed out connecting to the live event stream. Please retry.")
+                }
+                sse.connect()
             }
-            sse.connect()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.connectionGeneration == generation,
+                      self.sseClient === sse else { return }
+                self.finishSSEConnectionWait()
+            }
         }
     }
 

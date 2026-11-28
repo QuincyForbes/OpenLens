@@ -29,7 +29,7 @@ struct MarkdownContentView: View {
     /// otherwise contain an entire generated file or log transcript.
     private static let codeChunkSize = 1_600
     private static let codeLanguageLabelLimit = 80
-    private static let parserQueue = DispatchQueue(
+    static let parserQueue = DispatchQueue(
         label: "com.openlens.MarkdownContentView.parser",
         qos: .userInitiated
     )
@@ -89,6 +89,29 @@ struct MarkdownContentView: View {
         return Prepared(cacheKey: key.intValue, blocks: parsed)
     }
 
+    /// Fast-path lookup for `DeferredMarkdownTextView`: returns any cached parse
+    /// immediately, and only parses synchronously on MainActor for tiny plain
+    /// strings without tables or link candidates so scrolling and session opens
+    /// never block the UI thread running `NSDataDetector` or table layout.
+    static func cachedOrTinyPlainPrepared(for text: String) -> Prepared? {
+        let key = cacheKey(for: text)
+        if let cached = blockCache.object(forKey: key), cached.sourceText == text {
+            return Prepared(cacheKey: key.intValue, blocks: cached.blocks)
+        }
+        guard text.utf8.count <= 512,
+              !text.utf8.contains(UInt8(ascii: "|")),
+              !containsLinkCandidate(text) else {
+            return nil
+        }
+        let parsed = parseBlocks(from: text)
+        blockCache.setObject(
+            BlocksBox(sourceText: text, blocks: parsed),
+            forKey: key,
+            cost: max(text.utf8.count * 4, 256)
+        )
+        return Prepared(cacheKey: key.intValue, blocks: parsed)
+    }
+
     /// The completion runs on the main queue, but all O(n) work (hashing,
     /// cache lookup and markdown parsing) has completed before that hop.
     static func prepare(_ text: String, completion: @escaping (Prepared) -> Void) {
@@ -116,7 +139,7 @@ struct MarkdownContentView: View {
         }
     }
 
-    private static func cacheKey(for text: String) -> NSNumber {
+    static func cacheKey(for text: String) -> NSNumber {
         // Use Swift Hasher for the cache key — O(n) like NSString hash but
         // avoids the NSString copy overhead for long messages (10K+ chars).
         var hasher = Hasher()
@@ -1118,7 +1141,7 @@ struct DeferredMarkdownTextView: View {
     var body: some View {
         let activePrepared: MarkdownContentView.Prepared? =
             (preparedText == text ? prepared : nil)
-            ?? MarkdownContentView.cachedOrImmediatePrepared(for: text)
+            ?? MarkdownContentView.cachedOrTinyPlainPrepared(for: text)
 
         Group {
             if let activePrepared {
@@ -1144,7 +1167,7 @@ struct DeferredMarkdownTextView: View {
         if preparedText == targetText, prepared != nil {
             return
         }
-        if let immediate = MarkdownContentView.cachedOrImmediatePrepared(for: targetText) {
+        if let immediate = MarkdownContentView.cachedOrTinyPlainPrepared(for: targetText) {
             prepared = immediate
             preparedText = targetText
         } else {

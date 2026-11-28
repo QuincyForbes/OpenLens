@@ -884,7 +884,13 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
     private var v2EventAdapter = V2EventAdapter()
     private var globalToolNamesByKey: [String: String] = [:]
     private var lastGlobalProgressUptimeBySessionID: [String: TimeInterval] = [:]
+    private var pendingGlobalActivityBySessionID: [String: GlobalSessionActivityEvent] = [:]
+    private var pendingGlobalActivityOrder: [String] = []
+    private var pendingGlobalUpdatedSessionIDs: [String] = []
+    private var pendingGlobalUpdatedSessionSet: Set<String> = []
+    private var pendingGlobalActivityFlushWorkItem: DispatchWorkItem?
     private static let globalProgressThrottleInterval: TimeInterval = 0.25
+    private static let globalActivityBatchInterval: TimeInterval = 0.15
     private var shouldReconnect = true
     private var reconnectDelay: TimeInterval = 2.0
     /// System uptime of the last `onLiveness` delivery; nil forces the next
@@ -1242,6 +1248,12 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
         textSnapshotCache.removeAll()
         globalToolNamesByKey.removeAll()
         lastGlobalProgressUptimeBySessionID.removeAll()
+        pendingGlobalActivityFlushWorkItem?.cancel()
+        pendingGlobalActivityFlushWorkItem = nil
+        pendingGlobalActivityBySessionID.removeAll()
+        pendingGlobalActivityOrder.removeAll()
+        pendingGlobalUpdatedSessionIDs.removeAll()
+        pendingGlobalUpdatedSessionSet.removeAll()
         isTransportPausedForMainBackpressure = false
         transportTaskSuspendedByBackpressure = false
         bufferedDrainScheduled = false
@@ -2344,10 +2356,12 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
 
     private func deliverInboundEventImmediately(_ inboundEvent: SSEInboundEvent, byteCount: Int) {
         if !coalesceMainMailbox(with: inboundEvent, byteCount: byteCount) {
-            precondition(
-                pendingMainEvents.append(inboundEvent, byteCount: byteCount),
-                "Transport backpressure must keep the main event mailbox below capacity"
-            )
+            if !pendingMainEvents.append(inboundEvent, byteCount: byteCount) {
+                // Mailbox unexpectedly reached hard capacity despite backpressure;
+                // signal a synchronization gap so the chat reconciles cleanly
+                // instead of crashing the app.
+                reportSynchronizationGap(.overflow)
+            }
         }
         scheduleMainDeliveryIfNeeded()
         pauseTransportForMainBackpressureIfNeeded()
@@ -2653,8 +2667,81 @@ final class SSEClient: NSObject, URLSessionDataDelegate {
 
     private func emitGlobalSessionActivity(_ activity: GlobalSessionActivityEvent) {
         guard onGlobalSessionActivity != nil else { return }
+
+        switch activity {
+        case let .updated(sessionID):
+            if pendingGlobalUpdatedSessionSet.insert(sessionID).inserted {
+                pendingGlobalUpdatedSessionIDs.append(sessionID)
+            }
+        case let .busy(sessionID, _, _),
+             let .ended(sessionID),
+             let .deleted(sessionID):
+            if pendingGlobalActivityBySessionID[sessionID] == nil {
+                pendingGlobalActivityOrder.append(sessionID)
+            }
+            pendingGlobalActivityBySessionID[sessionID] = activity
+        case let .progress(sessionID, phase, incrementsStep):
+            if let existing = pendingGlobalActivityBySessionID[sessionID],
+               case let .progress(_, _, existingIncrement) = existing {
+                pendingGlobalActivityBySessionID[sessionID] = .progress(
+                    sessionID: sessionID,
+                    phase: phase,
+                    incrementsStep: existingIncrement || incrementsStep
+                )
+            } else {
+                if pendingGlobalActivityBySessionID[sessionID] == nil {
+                    pendingGlobalActivityOrder.append(sessionID)
+                }
+                pendingGlobalActivityBySessionID[sessionID] = activity
+            }
+        }
+
+        scheduleGlobalSessionActivityFlush()
+    }
+
+    private func scheduleGlobalSessionActivityFlush() {
+        guard pendingGlobalActivityFlushWorkItem == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.flushPendingGlobalSessionActivity()
+        }
+        pendingGlobalActivityFlushWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + Self.globalActivityBatchInterval, execute: workItem)
+    }
+
+    private func flushPendingGlobalSessionActivity() {
+        pendingGlobalActivityFlushWorkItem?.cancel()
+        pendingGlobalActivityFlushWorkItem = nil
+
+        guard onGlobalSessionActivity != nil else {
+            pendingGlobalActivityBySessionID.removeAll(keepingCapacity: true)
+            pendingGlobalActivityOrder.removeAll(keepingCapacity: true)
+            pendingGlobalUpdatedSessionIDs.removeAll(keepingCapacity: true)
+            pendingGlobalUpdatedSessionSet.removeAll(keepingCapacity: true)
+            return
+        }
+
+        var batch: [GlobalSessionActivityEvent] = []
+        batch.reserveCapacity(pendingGlobalActivityOrder.count + pendingGlobalUpdatedSessionIDs.count)
+        for sessionID in pendingGlobalActivityOrder {
+            if let event = pendingGlobalActivityBySessionID[sessionID] {
+                batch.append(event)
+            }
+        }
+        for sessionID in pendingGlobalUpdatedSessionIDs {
+            batch.append(.updated(sessionID: sessionID))
+        }
+
+        pendingGlobalActivityBySessionID.removeAll(keepingCapacity: true)
+        pendingGlobalActivityOrder.removeAll(keepingCapacity: true)
+        pendingGlobalUpdatedSessionIDs.removeAll(keepingCapacity: true)
+        pendingGlobalUpdatedSessionSet.removeAll(keepingCapacity: true)
+
+        guard !batch.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.onGlobalSessionActivity?(activity)
+            guard let callback = self?.onGlobalSessionActivity else { return }
+            for event in batch {
+                callback(event)
+            }
         }
     }
 

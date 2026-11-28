@@ -167,6 +167,9 @@ final class ChatMessage: Identifiable {
         let id: String
         private(set) var sealedChunks: [Chunk] = []
         private(set) var tail: String = ""
+        /// Fast-path flag so streaming views skip table detection completely
+        /// unless a pipe character has actually appeared in this stream.
+        private(set) var mayContainTable = false
         /// A recovered history prefix is retained as one shared String rather
         /// than synchronously joining and re-chunking a large live response on
         /// MainActor. New deltas continue in `sealedChunks` / `tail`.
@@ -208,6 +211,9 @@ final class ChatMessage: Identifiable {
 
         func append(_ text: String) {
             guard !text.isEmpty else { return }
+            if !mayContainTable, text.utf8.contains(UInt8(ascii: "|")) {
+                mayContainTable = true
+            }
             tail += text
             sealCompletedChunks()
         }
@@ -222,6 +228,7 @@ final class ChatMessage: Identifiable {
             clearHistoryBaseline()
             sealedChunks = []
             tail = ""
+            mayContainTable = false
             nextChunkID = 0
             append(text)
         }
@@ -230,6 +237,7 @@ final class ChatMessage: Identifiable {
             clearHistoryBaseline()
             sealedChunks = []
             tail = ""
+            mayContainTable = false
             nextChunkID = 0
             append(chunks: chunks)
         }
@@ -238,6 +246,7 @@ final class ChatMessage: Identifiable {
             clearHistoryBaseline()
             sealedChunks = []
             tail = ""
+            mayContainTable = false
             nextChunkID = 0
         }
 
@@ -257,6 +266,7 @@ final class ChatMessage: Identifiable {
                 historyBaselineEstimatedCharacterCount = metadata.estimatedCharacterCount
                 sealedChunks = []
                 tail = ""
+                mayContainTable = serverText.utf8.contains(UInt8(ascii: "|"))
                 nextChunkID = 0
             }
         }

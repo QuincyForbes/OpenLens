@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -9,64 +10,245 @@ enum MarkdownTablePresentationStyle: Equatable {
     case embeddedOnAccent
 }
 
-/// Renders text with embedded Markdown tables cleanly in contexts that do not
-/// run a full Markdown document pass (user bubbles, streaming text, tool output,
-/// reasoning, queued prompts). When no pipe table is present, it takes a zero-
-/// allocation fast path directly to `prose(text)`.
-struct TableAwareTextView<ProseContent: View>: View {
-    let text: String
+/// Caches and offloads `MarkdownTable` splitting + `PreparedTable` construction
+/// so `TableAwareTextView` and streaming text views never re-run regex,
+/// `AttributedString(markdown:)`, or `NSDataDetector` on `@MainActor` every frame.
+enum TableAwareTextParser {
+    enum PreparedSegment: Identifiable {
+        case text(id: Int, text: String)
+        case table(id: Int, table: MarkdownContentView.PreparedTable)
+        case blockquote(id: Int, segments: [PreparedSegment])
+
+        var id: Int {
+            switch self {
+            case let .text(id, _), let .table(id, _), let .blockquote(id, _):
+                return id
+            }
+        }
+    }
+
+    struct Prepared {
+        let cacheKey: Int
+        let sourceText: String
+        let segments: [PreparedSegment]
+        let hasTables: Bool
+    }
+
+    private final class PreparedBox {
+        let prepared: Prepared
+        init(_ prepared: Prepared) {
+            self.prepared = prepared
+        }
+    }
+
+    private static let cache: NSCache<NSNumber, PreparedBox> = {
+        let c = NSCache<NSNumber, PreparedBox>()
+        c.countLimit = 160
+        c.totalCostLimit = 6 * 1_024 * 1_024
+        return c
+    }()
+
+    static func cachedPrepared(for text: String) -> Prepared? {
+        guard text.utf8.contains(UInt8(ascii: "|")) else { return nil }
+        let key = MarkdownContentView.cacheKey(for: text)
+        if let hit = cache.object(forKey: key), hit.prepared.sourceText == text {
+            return hit.prepared
+        }
+        return nil
+    }
+
+    static func cachedOrSmallPrepared(for text: String) -> Prepared? {
+        guard text.utf8.contains(UInt8(ascii: "|")) else { return nil }
+        let key = MarkdownContentView.cacheKey(for: text)
+        if let hit = cache.object(forKey: key), hit.prepared.sourceText == text {
+            return hit.prepared
+        }
+        guard text.utf8.count <= 1_024 else { return nil }
+        let parsed = parse(text, key: key)
+        cache.setObject(PreparedBox(parsed), forKey: key, cost: max(text.utf8.count * 4, 256))
+        return parsed
+    }
+
+    static func prepare(_ text: String, completion: @escaping (Prepared) -> Void) {
+        MarkdownContentView.parserQueue.async {
+            let key = MarkdownContentView.cacheKey(for: text)
+            let result: Prepared
+            if let hit = cache.object(forKey: key), hit.prepared.sourceText == text {
+                result = hit.prepared
+            } else {
+                result = parse(text, key: key)
+                cache.setObject(PreparedBox(result), forKey: key, cost: max(text.utf8.count * 4, 256))
+            }
+            DispatchQueue.main.async {
+                completion(result)
+            }
+        }
+    }
+
+    private static func parse(_ text: String, key: NSNumber) -> Prepared {
+        guard MarkdownTable.containsTable(text) else {
+            return Prepared(cacheKey: key.intValue, sourceText: text, segments: [], hasTables: false)
+        }
+        let rawSegments = MarkdownTable.splitTextAndTables(text)
+        var hasTables = false
+        let preparedSegments: [PreparedSegment] = rawSegments.enumerated().map { offset, segment in
+            switch segment {
+            case .text(let chunk):
+                return .text(id: offset, text: chunk)
+            case .table(let table):
+                hasTables = true
+                return .table(id: offset, table: MarkdownContentView.prepareTable(table, id: offset))
+            case .blockquote(let nested):
+                let nestedPrepared: [PreparedSegment] = nested.enumerated().compactMap { nestedOffset, child in
+                    let childID = offset * 1_000 + nestedOffset + 1
+                    switch child {
+                    case .text(let chunk):
+                        return .text(id: childID, text: chunk)
+                    case .table(let table):
+                        hasTables = true
+                        return .table(id: childID, table: MarkdownContentView.prepareTable(table, id: childID))
+                    case .blockquote:
+                        return nil
+                    }
+                }
+                return .blockquote(id: offset, segments: nestedPrepared)
+            }
+        }
+        return Prepared(
+            cacheKey: key.intValue,
+            sourceText: text,
+            segments: preparedSegments,
+            hasTables: hasTables
+        )
+    }
+}
+
+struct TableAwarePreparedSegmentsView<ProseContent: View>: View {
+    let segments: [TableAwareTextParser.PreparedSegment]
     let usesRetroTypography: Bool
     var tableStyle: MarkdownTablePresentationStyle = .standard
     var spacing: CGFloat = 10
     @ViewBuilder let prose: (String) -> ProseContent
 
     var body: some View {
-        if MarkdownTable.containsTable(text) {
-            let segments = MarkdownTable.splitTextAndTables(text)
-            VStack(alignment: .leading, spacing: spacing) {
-                ForEach(Array(segments.enumerated()), id: \.offset) { offset, segment in
-                    switch segment {
-                    case .text(let chunk):
-                        prose(chunk)
-                    case .table(let table):
-                        MarkdownTableBlockView(
-                            table: MarkdownContentView.prepareTable(table, id: offset),
-                            usesRetroTypography: usesRetroTypography,
-                            presentationStyle: tableStyle
-                        )
-                    case .blockquote(let nested):
-                        HStack(alignment: .top, spacing: 0) {
-                            Rectangle()
-                                .fill(usesRetroTypography ? RetroChatStyle.mutedInk : Color(.systemGray3))
-                                .frame(width: 3)
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(segments) { segment in
+                switch segment {
+                case let .text(_, chunk):
+                    prose(chunk)
+                case let .table(_, table):
+                    MarkdownTableBlockView(
+                        table: table,
+                        usesRetroTypography: usesRetroTypography,
+                        presentationStyle: tableStyle
+                    )
+                case let .blockquote(_, nested):
+                    HStack(alignment: .top, spacing: 0) {
+                        Rectangle()
+                            .fill(usesRetroTypography ? RetroChatStyle.mutedInk : Color(.systemGray3))
+                            .frame(width: 3)
 
-                            VStack(alignment: .leading, spacing: spacing) {
-                                ForEach(Array(nested.enumerated()), id: \.offset) { nestedOffset, child in
-                                    switch child {
-                                    case .text(let chunk):
-                                        prose(chunk)
-                                    case .table(let table):
-                                        MarkdownTableBlockView(
-                                            table: MarkdownContentView.prepareTable(
-                                                table,
-                                                id: offset * 1_000 + nestedOffset + 1
-                                            ),
-                                            usesRetroTypography: usesRetroTypography,
-                                            presentationStyle: tableStyle
-                                        )
-                                    case .blockquote:
-                                        EmptyView()
-                                    }
+                        VStack(alignment: .leading, spacing: spacing) {
+                            ForEach(nested) { child in
+                                switch child {
+                                case let .text(_, chunk):
+                                    prose(chunk)
+                                case let .table(_, table):
+                                    MarkdownTableBlockView(
+                                        table: table,
+                                        usesRetroTypography: usesRetroTypography,
+                                        presentationStyle: tableStyle
+                                    )
+                                case .blockquote:
+                                    EmptyView()
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 10)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 10)
                     }
                 }
             }
-        } else {
-            prose(text)
+        }
+    }
+}
+
+/// Renders text with embedded Markdown tables cleanly in contexts that do not
+/// run a full Markdown document pass (user bubbles, streaming text, tool output,
+/// reasoning, queued prompts). When no pipe character is present, it takes a
+/// zero-allocation fast path directly to `prose(text)`. Larger texts with pipes
+/// are parsed and cached off-main-thread on `MarkdownContentView.parserQueue`.
+struct TableAwareTextView<ProseContent: View>: View {
+    let text: String
+    let usesRetroTypography: Bool
+    let tableStyle: MarkdownTablePresentationStyle
+    let spacing: CGFloat
+    let prose: (String) -> ProseContent
+
+    @State private var prepared: TableAwareTextParser.Prepared?
+    @State private var requestID = UUID()
+
+    init(
+        text: String,
+        usesRetroTypography: Bool,
+        tableStyle: MarkdownTablePresentationStyle = .standard,
+        spacing: CGFloat = 10,
+        @ViewBuilder prose: @escaping (String) -> ProseContent
+    ) {
+        self.text = text
+        self.usesRetroTypography = usesRetroTypography
+        self.tableStyle = tableStyle
+        self.spacing = spacing
+        self.prose = prose
+    }
+
+    var body: some View {
+        let hasPipe = text.utf8.contains(UInt8(ascii: "|"))
+        let activePrepared: TableAwareTextParser.Prepared? = hasPipe
+            ? ((prepared?.sourceText == text ? prepared : nil)
+                ?? TableAwareTextParser.cachedOrSmallPrepared(for: text))
+            : nil
+
+        Group {
+            if let activePrepared, activePrepared.hasTables {
+                TableAwarePreparedSegmentsView(
+                    segments: activePrepared.segments,
+                    usesRetroTypography: usesRetroTypography,
+                    tableStyle: tableStyle,
+                    spacing: spacing,
+                    prose: prose
+                )
+            } else {
+                prose(text)
+            }
+        }
+        .onAppear {
+            syncPreparation(for: text)
+        }
+        .onChange(of: text) { _, newText in
+            syncPreparation(for: newText)
+        }
+    }
+
+    private func syncPreparation(for targetText: String) {
+        guard targetText.utf8.contains(UInt8(ascii: "|")) else {
+            if prepared != nil {
+                prepared = nil
+            }
+            return
+        }
+        if prepared?.sourceText == targetText {
+            return
+        }
+        if let immediate = TableAwareTextParser.cachedOrSmallPrepared(for: targetText) {
+            prepared = immediate
+            return
+        }
+        let nextID = UUID()
+        requestID = nextID
+        TableAwareTextParser.prepare(targetText) { parsed in
+            guard requestID == nextID else { return }
+            prepared = parsed
         }
     }
 }
@@ -190,8 +372,9 @@ struct MarkdownTableBlockView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
-            if abs(containerWidth - newWidth) > 0.5 {
-                containerWidth = newWidth
+            let quantized = (newWidth / 4).rounded() * 4
+            if quantized > 0, abs(containerWidth - quantized) >= 4 {
+                containerWidth = quantized
             }
         }
         .background(cardBackground)

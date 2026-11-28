@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -1597,14 +1598,54 @@ private struct StreamingTableAwareTextView: View {
     let usesRetroTypography: Bool
 
     var body: some View {
+        // Only observe `mayContainTable` on the fast path so ordinary streaming
+        // responses keep SealedStreamingTextChunks and StreamingTextTail
+        // completely isolated from each other.
+        if projection.mayContainTable {
+            StreamingPipeTableTextView(
+                projection: projection,
+                font: font,
+                color: color,
+                usesRetroTypography: usesRetroTypography
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                SealedStreamingTextChunks(projection: projection, font: font, color: color)
+                StreamingTextTail(projection: projection, font: font, color: color)
+            }
+        }
+    }
+}
+
+/// Throttles table detection and preparation off-main-thread while streaming
+/// text containing `|` so 40ms token flushes never synchronously run Markdown
+/// table splitting, regexes, or `NSDataDetector` on `@MainActor`.
+private struct StreamingPipeTableTextView: View {
+    let projection: ChatMessage.StreamingTextProjection
+    let font: Font
+    let color: Color
+    let usesRetroTypography: Bool
+
+    @State private var prepared: TableAwareTextParser.Prepared?
+    @State private var preparedOmittedCount = 0
+    @State private var parseTask: Task<Void, Never>?
+    @State private var parseGeneration: UInt = 0
+    @State private var lastScheduledUptime: TimeInterval = 0
+
+    private static let throttleInterval: TimeInterval = 0.28
+
+    var body: some View {
         let liveWindow = projection.liveWindow
         let tail = projection.tail
-        let hasPipe = tail.utf8.contains(UInt8(ascii: "|"))
-            || liveWindow.sealedChunks.contains(where: { $0.text.utf8.contains(UInt8(ascii: "|")) })
+        let revision = "\(liveWindow.omittedSealedChunkCount):\(liveWindow.sealedChunks.count):\(tail.utf8.count)"
 
-        if hasPipe {
-            let combined = liveWindow.sealedChunks.map(\.text).joined() + tail
-            if MarkdownTable.containsTable(combined) {
+        Group {
+            if let prepared, prepared.hasTables {
+                let trailingDelta = liveTrailingDelta(
+                    liveWindow: liveWindow,
+                    tail: tail,
+                    prepared: prepared
+                )
                 VStack(alignment: .leading, spacing: 8) {
                     if liveWindow.omittedSealedChunkCount > 0 {
                         Text(AppText.streamingEarlierTextHidden(liveWindow.omittedSealedChunkCount))
@@ -1614,12 +1655,19 @@ private struct StreamingTableAwareTextView: View {
                             .accessibilityAddTraits(.isStaticText)
                     }
 
-                    TableAwareTextView(
-                        text: combined,
+                    TableAwarePreparedSegmentsView(
+                        segments: prepared.segments,
                         usesRetroTypography: usesRetroTypography,
                         spacing: 8
                     ) { prose in
                         Text(prose)
+                            .font(font)
+                            .foregroundStyle(color)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if !trailingDelta.isEmpty {
+                        Text(trailingDelta)
                             .font(font)
                             .foregroundStyle(color)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1631,10 +1679,65 @@ private struct StreamingTableAwareTextView: View {
                     StreamingTextTail(projection: projection, font: font, color: color)
                 }
             }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                SealedStreamingTextChunks(projection: projection, font: font, color: color)
-                StreamingTextTail(projection: projection, font: font, color: color)
+        }
+        .onAppear {
+            scheduleTableRefresh()
+        }
+        .onChange(of: revision) { _, _ in
+            scheduleTableRefresh()
+        }
+        .onDisappear {
+            parseTask?.cancel()
+            parseTask = nil
+        }
+    }
+
+    private func liveTrailingDelta(
+        liveWindow: ChatMessage.StreamingTextProjection.LiveWindow,
+        tail: String,
+        prepared: TableAwareTextParser.Prepared
+    ) -> String {
+        guard liveWindow.omittedSealedChunkCount == preparedOmittedCount else { return "" }
+        let combined = liveWindow.sealedChunks.map(\.text).joined() + tail
+        guard combined.utf8.count > prepared.sourceText.utf8.count,
+              combined.hasPrefix(prepared.sourceText) else {
+            return ""
+        }
+        return String(combined.dropFirst(prepared.sourceText.count))
+    }
+
+    private func scheduleTableRefresh() {
+        guard parseTask == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - lastScheduledUptime
+        let remaining = max(0, Self.throttleInterval - elapsed)
+
+        parseTask = Task {
+            if remaining > 0 {
+                try? await Task.sleep(for: .milliseconds(Int(remaining * 1_000)))
+            }
+            guard !Task.isCancelled else {
+                parseTask = nil
+                return
+            }
+            let liveWindow = projection.liveWindow
+            let omitted = liveWindow.omittedSealedChunkCount
+            let combined = liveWindow.sealedChunks.map(\.text).joined() + projection.tail
+            lastScheduledUptime = ProcessInfo.processInfo.systemUptime
+            parseTask = nil
+            parseGeneration &+= 1
+            let generation = parseGeneration
+
+            if let cached = TableAwareTextParser.cachedPrepared(for: combined) {
+                prepared = cached
+                preparedOmittedCount = omitted
+                return
+            }
+
+            TableAwareTextParser.prepare(combined) { parsed in
+                guard generation == parseGeneration else { return }
+                prepared = parsed
+                preparedOmittedCount = omitted
             }
         }
     }
@@ -1725,7 +1828,7 @@ private struct UserMessageBubbleContentView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 if isExpandedInline && !inlineChunks.isEmpty {
-                    if MarkdownTable.containsTable(text) {
+                    if text.utf8.contains(UInt8(ascii: "|")) {
                         TableAwareTextView(
                             text: text,
                             usesRetroTypography: isRetroChat,
